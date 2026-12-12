@@ -1,0 +1,82 @@
+[
+  {
+    "curso": "Inglês do Zero ao Intermediário",
+    "categoria": "geral",
+    "nivel": "iniciante",
+    "cargaHoraria": 120,
+    "preco": 89,
+    "cobranca": "por mês",
+    "disponivel": true,
+    "destaque": true
+  },
+  {
+    "curso": "Inglês Intermediário Completo",
+    "categoria": "geral",
+    "nivel": "intermediario",
+    "cargaHoraria": 100,
+    "preco": 89,
+    "cobranca": "por mês",
+    "disponivel": true,
+    "destaque": false
+  },
+  {
+    "curso": "Inglês Avançado e Fluência",
+    "categoria": "geral",
+    "nivel": "avancado",
+    "cargaHoraria": 80,
+    "preco": 99,
+    "cobranca": "por mês",
+    "disponivel": true,
+    "destaque": false
+  },
+  {
+    "curso": "Inglês para Viagem",
+    "categoria": "viagem",
+    "nivel": "iniciante",
+    "cargaHoraria": 30,
+    "preco": 197,
+    "cobranca": "pagamento único",
+    "disponivel": true,
+    "destaque": true
+  },
+  {
+    "curso": "Inglês para Negócios",
+    "categoria": "carreira",
+    "nivel": "intermediario",
+    "cargaHoraria": 60,
+    "preco": 297,
+    "cobranca": "pagamento único",
+    "disponivel": true,
+    "destaque": true
+  },
+  {
+    "curso": "Conversação Intensiva",
+    "categoria": "conversação",
+    "nivel": "intermediario",
+    "cargaHoraria": 40,
+    "preco": 147,
+    "cobranca": "por mês",
+    "disponivel": true,
+    "destaque": false
+  },
+  {
+    "curso": "Preparatório IELTS",
+    "categoria": "provas",
+    "nivel": "avancado",
+    "cargaHoraria": 50,
+    "preco": 497,
+    "cobranca": "pagamento único",
+    "disponivel": true,
+    "destaque": false
+  },
+  {
+    "curso": "Preparatório TOEFL",
+    "categoria": "provas",
+    "nivel": "avancado",
+    "cargaHoraria": 50,
+    "preco": 497,
+    "cobranca": "pagamento único",
+    "disponivel": true,
+    "destaque": false
+  }
+]
