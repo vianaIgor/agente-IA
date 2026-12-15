@@ -1,11 +1,10 @@
 import type { FunctionDeclaration } from "@google/genai";
 import { config } from "./config";
+import { agendaAtiva, planilhaAtiva } from "./prod-config";
 import { notificarLead } from "./notificar";
 import { pausar } from "./pausa";
 import {
   booleano,
-  guardarLead,
-  leadAnterior,
   moeda,
   normalizar,
   preferir,
@@ -13,6 +12,9 @@ import {
   type Campo,
 } from "./catalogo";
 import type { Handler } from "./tool-runner";
+import { buscarLead, buscarAgendamentoAtivo, marcarPlanilhaOk, salvarLead } from "./store";
+import { enviarParaPlanilha } from "./planilha";
+import { buscarHorarios, marcarHorario, type Periodo } from "./agenda";
 import catalogoRaw from "./data/catalogo.json";
 
 /**
@@ -276,8 +278,12 @@ function formatarParaHumano(lead: Lead, telefoneCliente: string): string {
   return linhas.join("\n");
 }
 
-function registrarLead(args: Record<string, unknown>, chatid: string) {
-  const anterior = leadAnterior<Lead>(chatid);
+async function registrarLead(args: Record<string, unknown>, chatid: string) {
+  const existente = await buscarLead(chatid);
+  const anterior = existente?.dados as Lead | undefined;
+
+  // Com agenda real, o horario vem do que o CODIGO marcou -- nunca do que o modelo diz.
+  const marcado = agendaAtiva() ? await buscarAgendamentoAtivo(chatid) : undefined;
 
   const lead: Lead = {
     nome: preferir(String(args.nome ?? ""), anterior?.nome, "nao informado"),
@@ -292,20 +298,35 @@ function registrarLead(args: Record<string, unknown>, chatid: string) {
     ),
     // Sem aceite do cliente, quem vai atender precisa enxergar que ficou
     // faltando em vez de ver um horario que ninguem confirmou.
-    agendamento: preferir(String(args.agendamento ?? ""), anterior?.agendamento, "nao agendado"),
+    agendamento: marcado
+      ? `${marcado.tipo}, ${marcado.rotulo}`
+      : preferir(String(args.agendamento ?? ""), anterior?.agendamento, "nao agendado"),
   };
 
-  guardarLead(chatid, lead);
+  // 1) Persiste ANTES de notificar: lead que so existe no log some no proximo deploy.
+  const id = await salvarLead(chatid, lead);
 
-  // Este console.log e o "CRM" da demo -- aparece nos logs do servidor.
+  // Este console.log continua util como trilha de auditoria nos logs do servidor.
   const titulo = anterior ? "LEAD ATUALIZADO" : "LEAD QUALIFICADO";
   console.log(
     `\n===== ${titulo} =====\n` +
-      JSON.stringify({ ...lead, registradoEm: new Date().toISOString() }, null, 2) +
+      JSON.stringify({ id, ...lead, registradoEm: new Date().toISOString() }, null, 2) +
       "\n============================\n"
   );
 
   const telefone = chatid.split("@")[0] ?? chatid;
+
+  // 2) CRM (Google Sheets). Nao bloqueia a conversa: se falhar, o banco guardou o lead
+  //    sem a marca de sincronia e o reenvio automatico tenta de novo.
+  if (planilhaAtiva()) {
+    void enviarParaPlanilha(id, telefone, lead, new Date(), config.timezone)
+      .then(() => marcarPlanilhaOk(id))
+      .catch((e) =>
+        console.warn("[planilha] falhou, fica na fila de reenvio:", e instanceof Error ? e.message : e)
+      );
+  }
+
+  // 3) Aviso a quem vai atender (WhatsApp e webhook).
   notificarLead(lead, formatarParaHumano(lead, telefone), chatid);
 
   // Humano assumiu -- o agente sai da frente. Bot que continua falando por cima
@@ -332,103 +353,180 @@ function registrarLead(args: Record<string, unknown>, chatid: string) {
 }
 
 // ---------------------------------------------------------------------------
+// Agenda
+// ---------------------------------------------------------------------------
+
+function consultarHorarios(args: Record<string, unknown>) {
+  const data = typeof args.data === "string" ? args.data.trim() : undefined;
+  const periodo =
+    args.periodo === "manha" || args.periodo === "tarde" || args.periodo === "noite"
+      ? (args.periodo as Periodo)
+      : undefined;
+  return buscarHorarios({ data, periodo });
+}
+
+// ---------------------------------------------------------------------------
 // Declaracoes para o Gemini
 // ---------------------------------------------------------------------------
 
 const AREAS = categoriasDisponiveis();
 
-export const declaracoes: FunctionDeclaration[] = [
-  {
-    name: "buscarCurso",
-    description:
-      "Busca um curso pelo nome ou tema (ex: viagem, negocios, IELTS, conversacao). Use sempre que o cliente citar um curso especifico. Unica fonte de preco valida.",
-    parametersJsonSchema: {
-      type: "object",
-      properties: {
-        termo: {
-          type: "string",
-          description:
-            "O nome ou tema do curso, curto. Ex: 'viagem', 'negocios', 'ielts', 'conversacao'.",
-        },
-      },
-      required: ["termo"],
-    },
-  },
-  {
-    name: "listarCursos",
-    description:
-      "Mostra opcoes de curso com o total disponivel. Use quando o cliente nao souber o que quer, falar so do objetivo (trabalho, viagem, prova), do nivel ou de uma faixa de preco. Retorna poucos itens de proposito: cite no maximo 2 na sua mensagem.",
-    parametersJsonSchema: {
-      type: "object",
-      properties: {
-        categoria: {
-          type: "string",
-          ...(AREAS.length > 0 ? { enum: AREAS } : {}),
-          description:
-            "Area do curso. Traduza o objetivo do cliente para a area mais proxima (ex: trabalho -> carreira). Omita para trazer todas.",
-        },
-        nivel: {
-          type: "string",
-          enum: ["iniciante", "intermediario", "avancado"],
-          description: "Nivel que o cliente disse ter. Omita se ele nao disse.",
-        },
-        precoMax: {
-          type: "number",
-          description:
-            "Teto de preco em reais, sem pontuacao. Ex: cliente falou 'ate 100 reais' -> 100. Use assim que ele der uma faixa.",
-        },
+const declBuscarCurso: FunctionDeclaration = {
+  name: "buscarCurso",
+  description:
+    "Busca um curso pelo nome ou tema (ex: viagem, negocios, IELTS, conversacao). Use sempre que o cliente citar um curso especifico. Unica fonte de preco valida.",
+  parametersJsonSchema: {
+    type: "object",
+    properties: {
+      termo: {
+        type: "string",
+        description:
+          "O nome ou tema do curso, curto. Ex: 'viagem', 'negocios', 'ielts', 'conversacao'.",
       },
     },
+    required: ["termo"],
   },
-  {
+};
+
+const declListarCursos: FunctionDeclaration = {
+  name: "listarCursos",
+  description:
+    "Mostra opcoes de curso com o total disponivel. Use quando o cliente nao souber o que quer, falar so do objetivo (trabalho, viagem, prova), do nivel ou de uma faixa de preco. Retorna poucos itens de proposito: cite no maximo 2 na sua mensagem.",
+  parametersJsonSchema: {
+    type: "object",
+    properties: {
+      categoria: {
+        type: "string",
+        ...(AREAS.length > 0 ? { enum: AREAS } : {}),
+        description:
+          "Area do curso. Traduza o objetivo do cliente para a area mais proxima (ex: trabalho -> carreira). Omita para trazer todas.",
+      },
+      nivel: {
+        type: "string",
+        enum: ["iniciante", "intermediario", "avancado"],
+        description: "Nivel que o cliente disse ter. Omita se ele nao disse.",
+      },
+      precoMax: {
+        type: "number",
+        description:
+          "Teto de preco em reais, sem pontuacao. Ex: cliente falou 'ate 100 reais' -> 100. Use assim que ele der uma faixa.",
+      },
+    },
+  },
+};
+
+const declConsultarHorarios: FunctionDeclaration = {
+  name: "consultarHorarios",
+  description:
+    "Consulta os horarios REAIS livres na agenda da equipe, para aula experimental ou conversa com o consultor. Unica fonte valida de horario: nunca proponha um horario que nao veio daqui. Chame depois de coletar os dados do cliente.",
+  parametersJsonSchema: {
+    type: "object",
+    properties: {
+      data: {
+        type: "string",
+        description:
+          "Dia que o cliente pediu, no formato AAAA-MM-DD. Converta 'quinta' ou 'amanha' usando a lista de proximos dias do seu contexto. Omita para ver os proximos dias livres.",
+      },
+      periodo: {
+        type: "string",
+        enum: ["manha", "tarde", "noite"],
+        description: "So se o cliente disse o periodo. Omita se ele nao disse.",
+      },
+    },
+  },
+};
+
+const declAgendarHorario: FunctionDeclaration = {
+  name: "agendarHorario",
+  description:
+    "Marca na agenda o horario que o CLIENTE aceitou. So chame depois que ele escolher um dos horarios devolvidos por consultarHorarios. Se retornar ok, chame registrarLead em seguida.",
+  parametersJsonSchema: {
+    type: "object",
+    properties: {
+      horario: {
+        type: "string",
+        description:
+          "O campo id do horario escolhido, copiado EXATAMENTE como veio de consultarHorarios.",
+      },
+      tipo: {
+        type: "string",
+        enum: ["aula experimental", "conversa com consultor"],
+        description: "O que o cliente aceitou fazer nesse horario.",
+      },
+      nome: { type: "string", description: "Nome do cliente." },
+      curso: { type: "string", description: "Curso de interesse, se ja souber." },
+      objetivo: { type: "string", description: "Objetivo dele com o ingles, se ja souber." },
+      nivelIngles: { type: "string", description: "Nivel que ele disse ter, se ja souber." },
+    },
+    required: ["horario", "tipo", "nome"],
+  },
+};
+
+/** Com agenda real o modelo NAO informa horario: o codigo preenche a partir do que marcou. */
+function declRegistrarLead(): FunctionDeclaration {
+  const propriedades: Record<string, unknown> = {
+    nome: { type: "string", description: "Nome do cliente." },
+    jaEAluno: {
+      type: "boolean",
+      description: "True se ele ja estuda na escola, false se esta conhecendo agora.",
+    },
+    objetivo: {
+      type: "string",
+      description:
+        "Para que ele quer aprender ingles, com as palavras dele. Ex: 'trabalho, reunioes com cliente gringo'.",
+    },
+    nivelIngles: {
+      type: "string",
+      description:
+        "Nivel que o cliente disse ter, com as palavras dele. Ex: 'iniciante', 'entende mas trava pra falar'.",
+    },
+    curso: {
+      type: "string",
+      description:
+        "Curso de interesse. Se ele ainda nao escolheu, escreva a area ou 'ainda definindo'.",
+    },
+    formaPagamento: {
+      type: "string",
+      description: "Preferencia dele. Ex: 'cartao parcelado', 'pix', 'boleto'.",
+    },
+  };
+
+  if (!agendaAtiva()) {
+    propriedades.agendamento = {
+      type: "string",
+      description:
+        "Formato (aula experimental ou conversa com o consultor) + dia da semana + DATA + periodo que o CLIENTE confirmou. " +
+        "SEMPRE com a data concreta, no formato 'aula experimental, quinta-feira 17/12, a noite'. " +
+        "Converta 'amanha'/'quinta' usando a lista de proximos dias do seu contexto -- " +
+        "quem vai atender precisa do dia, nao da palavra. " +
+        "Omita se ele recusou, nao respondeu ou respondeu outra coisa. NUNCA preencha com o " +
+        "periodo que voce sugeriu sem ele ter aceitado.",
+    };
+  }
+
+  return {
     name: "registrarLead",
-    description:
-      "Registra o lead qualificado e passa para o consultor humano. Chame quando tiver nome, se ja e aluno, objetivo, nivel, curso de interesse e forma de pagamento, e ja tiver proposto a aula experimental ou a conversa e ouvido a resposta.",
+    description: agendaAtiva()
+      ? "Registra o lead qualificado e passa para o consultor humano. Chame quando tiver nome, se ja e aluno, objetivo, nivel, curso de interesse e forma de pagamento, e ja tiver proposto o horario e ouvido a resposta. Se o cliente marcou um horario, chame agendarHorario ANTES. O horario marcado entra sozinho no lead."
+      : "Registra o lead qualificado e passa para o consultor humano. Chame quando tiver nome, se ja e aluno, objetivo, nivel, curso de interesse e forma de pagamento, e ja tiver proposto a aula experimental ou a conversa e ouvido a resposta.",
     parametersJsonSchema: {
       type: "object",
-      properties: {
-        nome: { type: "string", description: "Nome do cliente." },
-        jaEAluno: {
-          type: "boolean",
-          description: "True se ele ja estuda na escola, false se esta conhecendo agora.",
-        },
-        objetivo: {
-          type: "string",
-          description:
-            "Para que ele quer aprender ingles, com as palavras dele. Ex: 'trabalho, reunioes com cliente gringo'.",
-        },
-        nivelIngles: {
-          type: "string",
-          description:
-            "Nivel que o cliente disse ter, com as palavras dele. Ex: 'iniciante', 'entende mas trava pra falar'.",
-        },
-        curso: {
-          type: "string",
-          description:
-            "Curso de interesse. Se ele ainda nao escolheu, escreva a area ou 'ainda definindo'.",
-        },
-        formaPagamento: {
-          type: "string",
-          description: "Preferencia dele. Ex: 'cartao parcelado', 'pix', 'boleto'.",
-        },
-        agendamento: {
-          type: "string",
-          description:
-            "Formato (aula experimental ou conversa com o consultor) + dia da semana + DATA + periodo que o CLIENTE confirmou. " +
-            "SEMPRE com a data concreta, no formato 'aula experimental, quinta-feira 17/12, a noite'. " +
-            "Converta 'amanha'/'quinta' usando a lista de proximos dias do seu contexto -- " +
-            "quem vai atender precisa do dia, nao da palavra. " +
-            "Omita se ele recusou, nao respondeu ou respondeu outra coisa. NUNCA preencha com o " +
-            "periodo que voce sugeriu sem ele ter aceitado.",
-        },
-      },
+      properties: propriedades,
       required: ["nome", "jaEAluno", "objetivo", "nivelIngles", "curso", "formaPagamento"],
     },
-  },
+  };
+}
+
+export const declaracoes: FunctionDeclaration[] = [
+  declBuscarCurso,
+  declListarCursos,
+  ...(agendaAtiva() ? [declConsultarHorarios, declAgendarHorario] : []),
+  declRegistrarLead(),
 ];
 
 export const handlers: Record<string, Handler> = {
   buscarCurso,
   listarCursos,
   registrarLead,
+  ...(agendaAtiva() ? { consultarHorarios, agendarHorario: marcarHorario } : {}),
 };

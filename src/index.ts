@@ -8,8 +8,11 @@ import {
   responder,
   totalSessoes,
 } from "./agent";
-import { ficarOnline, responderComoHumano } from "./whatsapp";
+import { enviarTexto, ficarOnline, responderComoHumano } from "./whatsapp";
 import { estaPausado, limparPausasVencidas, pausar } from "./pausa";
+import { iniciarProducao } from "./producao";
+import { agendaAtiva, planilhaAtiva, prod } from "./prod-config";
+import { dbAtivo } from "./db";
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
@@ -119,7 +122,22 @@ async function processar(
   console.log(`[webhook] <- ${chatid}: ${texto.replace(/\n/g, " | ")}`);
   const marcador = marcarHistorico(chatid);
   try {
-    const resposta = await responder(chatid, texto, nomeContato);
+    let resposta: string;
+    try {
+      resposta = await responder(chatid, texto, nomeContato);
+    } catch (e) {
+      // Ja houve nova tentativa dentro de responder(). Se chegou aqui, o Gemini esta fora.
+      // Desfaz o turno (um functionCall sem resposta no historico quebra as proximas
+      // requisicoes) e avisa o cliente em vez de deixa-lo no silencio.
+      desfazerTurno(chatid, marcador);
+      console.error(`[webhook] gemini falhou de vez para ${chatid}:`, e);
+      if (!estaPausado(chatid)) {
+        await enviarTexto(chatid, prod.fraseErro).catch((err) =>
+          console.error("[webhook] nem o aviso de erro foi enviado:", err)
+        );
+      }
+      return;
+    }
 
     // Um humano pode ter assumido enquanto o Gemini pensava. Nesse caso a
     // resposta pronta atropelaria a fala dele -- engole e sai.
@@ -166,6 +184,9 @@ app.get("/health", (_req, res) => {
     subiuEm,
     sessoes: totalSessoes(),
     modelo: config.geminiModel,
+    banco: dbAtivo(),
+    planilha: planilhaAtiva(),
+    agenda: agendaAtiva(),
   });
 });
 
@@ -179,6 +200,21 @@ function segredoConfere(recebido: unknown): boolean {
   const a = new TextEncoder().encode(recebido);
   const b = new TextEncoder().encode(config.webhookSecret);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * Limite de mensagens por numero (janela de 1 minuto). Protege a conta do Gemini e o
+ * numero do WhatsApp contra loop de bot-contra-bot e contra payload forjado em massa.
+ */
+const janelaMensagens = new Map<string, number[]>();
+
+function excedeuLimite(chatid: string): boolean {
+  if (prod.rateLimitPorMin <= 0) return false;
+  const agora = Date.now();
+  const recentes = (janelaMensagens.get(chatid) ?? []).filter((t) => agora - t < 60_000);
+  recentes.push(agora);
+  janelaMensagens.set(chatid, recentes);
+  return recentes.length > prod.rateLimitPorMin;
 }
 
 app.post("/webhook", (req, res) => {
@@ -227,6 +263,11 @@ app.post("/webhook", (req, res) => {
       return;
     }
 
+    if (excedeuLimite(chatid)) {
+      console.warn(`[webhook] ${chatid}: acima de ${prod.rateLimitPorMin} msgs/min, ignorado`);
+      return;
+    }
+
     agendar(chatid, texto, msg.messageid, msg.senderName);
   } catch (e) {
     console.error("[webhook] payload invalido:", e);
@@ -251,10 +292,29 @@ if (!config.webhookSecret) {
 setInterval(limparSessoesOciosas, 15 * 60 * 1000).unref();
 setInterval(limparPausasVencidas, 15 * 60 * 1000).unref();
 
-app.listen(config.porta, () => {
-  console.log(`[boot] ${config.empresaNome} | ${config.empresaCidade}`);
-  console.log(`[boot] modelo: ${config.geminiModel} | agrupamento: ${config.debounceMs}ms`);
-  console.log(`[boot] ouvindo na porta ${config.porta}`);
-  // Nao bloqueia o boot: se falhar, o atendimento roda igual, so sem "digitando".
-  void ficarOnline();
+setInterval(() => {
+  const agora = Date.now();
+  for (const [chatid, marcas] of janelaMensagens) {
+    if (!marcas.some((t) => agora - t < 60_000)) janelaMensagens.delete(chatid);
+  }
+}, 5 * 60 * 1000).unref();
+
+/**
+ * Banco, planilha e agenda sobem ANTES de abrir a porta: nenhuma mensagem chega
+ * enquanto as pausas e as conversas ainda nao foram restauradas.
+ */
+async function iniciar(): Promise<void> {
+  await iniciarProducao();
+  app.listen(config.porta, () => {
+    console.log(`[boot] ${config.empresaNome} | ${config.empresaCidade}`);
+    console.log(`[boot] modelo: ${config.geminiModel} | agrupamento: ${config.debounceMs}ms`);
+    console.log(`[boot] ouvindo na porta ${config.porta}`);
+    // Nao bloqueia o boot: se falhar, o atendimento roda igual, so sem "digitando".
+    void ficarOnline();
+  });
+}
+
+iniciar().catch((e) => {
+  console.error("[boot] falhou:", e);
+  process.exit(1);
 });

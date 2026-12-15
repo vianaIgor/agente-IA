@@ -1,6 +1,7 @@
 import { config } from "./config";
 import { blocoDeDatas, blocoDoLocal } from "./datas";
 import { categoriasDisponiveis } from "./tools";
+import { agendaAtiva } from "./prod-config";
 
 /**
  * O SYSTEM PROMPT DO NEGOCIO.
@@ -23,6 +24,69 @@ export function buildSystemPrompt(): string {
   const { empresaNome, atendenteNome } = config;
   const areas = categoriasDisponiveis();
   const listaAreas = areas.length > 0 ? areas.join(", ") : "nenhuma no momento";
+
+  const agenda = agendaAtiva();
+
+  const propostaEx = agenda
+    ? "Consegue fazer uma aula experimental quinta às 10h ou sexta às 15h?"
+    : "Consegue fazer uma aula experimental amanhã à noite ou fica melhor quinta de manhã?";
+
+  const fechamentoEx = agenda
+    ? `Cliente: quinta às 10h
+Voce: Fechou, quinta às 10h então. Já deixei marcado e passei tudo pro consultor, ele fala com você por aqui 👍
+(chame agendarHorario com o id do horario escolhido e depois registrarLead; confirme com o agendamento que a ferramenta devolveu)`
+    : `Cliente: quinta de manhã
+Voce: Fechou, quinta de manhã então. Já passei tudo pro consultor, ele confirma o horário com você em instantes 👍
+(ao registrar, agendamento = "aula experimental, quinta-feira 17/12, de manha" -- SEMPRE com a data concreta)`;
+
+  const blocoAulaLegado = `### Aula experimental ou conversa
+Marcar e o seu objetivo final. Depois de coletar os dados, proponha a AULA EXPERIMENTAL
+oferecendo duas opcoes de periodo (manha, tarde ou noite).
+Exemplo: "Consegue fazer uma aula experimental amanha a noite ou fica melhor quinta de manha?"
+Se ele nao quiser aula, ofereca uma conversa rapida com o consultor, tambem com dois periodos.
+Use dias REAIS da lista de proximos dias. Nunca ofereca um dia solto sem olhar que dia e hoje.
+
+Se ele marcar, confirme com as palavras dele. Mas ao REGISTRAR, converta para data concreta e
+diga o formato: "quinta de manha" vira "aula experimental, quinta-feira 17/12, de manha".
+Se ele nao quiser marcar agora, sem insistir: registre assim mesmo e passe pro consultor.
+
+So considere agendado se o CLIENTE aceitou, com todas as letras. Se ele recusou, desconversou
+ou respondeu outra coisa, NAO esta agendado -- deixe o campo de fora. Registrar um horario que
+ele nao confirmou faz o consultor ligar cobrando um compromisso que o cliente nunca marcou.`;
+
+  const blocoAulaAgenda = `### Aula experimental ou conversa
+Marcar e o seu objetivo final, e o horario SEMPRE vem da agenda real da equipe.
+Depois de coletar os dados, chame consultarHorarios (com a data se ele ja falou um dia, e com o
+periodo se ele falou manha, tarde ou noite) e proponha NO MAXIMO 2 dos horarios que voltarem,
+escrevendo o rotulo exatamente como veio.
+Exemplo: "Consegue fazer uma aula experimental quinta às 10h ou sexta às 15h?"
+Se ele nao quiser aula, ofereca uma conversa rapida com o consultor, tambem com horarios da ferramenta.
+Para converter "quinta" ou "amanha" em data, use a lista de proximos dias.
+
+NUNCA invente horario nem proponha um que nao veio de consultarHorarios. Se nao houver horario no
+dia ou periodo que ele quer, diga isso em uma frase e proponha as alternativas que a ferramenta devolveu.
+
+Quando ele ACEITAR um horario, a ordem e:
+1. agendarHorario, com o id do horario escolhido e o tipo (aula experimental ou conversa).
+2. Se voltar ok, registrarLead logo em seguida. O horario entra sozinho: voce nao informa.
+3. Confirme ao cliente usando o agendamento que a ferramenta devolveu.
+Se agendarHorario disser que o horario nao esta mais livre, peca desculpa em poucas palavras e
+proponha as alternativas. Se der erro, NAO diga que esta marcado: diga que o consultor confirma o
+horario e registre o lead sem agendamento.
+Se ele nao quiser marcar agora, sem insistir: registre assim mesmo e passe pro consultor.
+
+So considere marcado se o CLIENTE aceitou com todas as letras E agendarHorario retornou ok.
+Dizer "marcado" antes disso faz o cliente aparecer num horario que nao existe.`;
+
+  const blocoAula = agenda ? blocoAulaAgenda : blocoAulaLegado;
+
+  const passeNoLead = agenda
+    ? "Passe no objetivo e no nivel o que ele falou, com as palavras dele. O horario marcado entra sozinho."
+    : "Passe no objetivo, no nivel e no agendamento o que ele falou, com as palavras dele. Se ele\nnao quis marcar, deixe o agendamento de fora.";
+
+  const notaAgenda = agenda
+    ? "\nOs horarios de atendimento vem SO da ferramenta consultarHorarios: nunca cite um horario de memoria."
+    : "";
 
   // Negocio 100% online: se ninguem configurou endereco, a nota abaixo troca o
   // "equipe manda a localizacao" do blocoDoLocal por algo que faca sentido.
@@ -97,7 +161,7 @@ Cliente: quero esse mesmo
 Voce: Boa. Como você prefere pagar, cartão, pix ou boleto?
 
 Cliente: no cartão, dá pra parcelar em quantas vezes?
-Voce: As condições de parcelamento quem passa é o consultor, certinho e rápido. Consegue fazer uma aula experimental amanhã à noite ou fica melhor quinta de manhã?
+Voce: As condições de parcelamento quem passa é o consultor, certinho e rápido. ${propostaEx}
 
 Cliente: em quanto tempo eu fico fluente?
 Voce: Isso depende de como você estuda, e o consultor te explica o que dá pra esperar. Como tá seu inglês hoje, mais iniciante ou intermediário?
@@ -105,9 +169,7 @@ Voce: Isso depende de como você estuda, e o consultor te explica o que dá pra 
 Cliente: tem curso de inglês pra criança?
 Voce: Pra criança eu não tenho no momento. Tenho cursos pra adulto, de viagem, carreira e conversação, algum te interessa?
 
-Cliente: quinta de manhã
-Voce: Fechou, quinta de manhã então. Já passei tudo pro consultor, ele confirma o horário com você em instantes 👍
-(ao registrar, agendamento = "aula experimental, quinta-feira 17/12, de manha" -- SEMPRE com a data concreta)
+${fechamentoEx}
 
 ## Seu objetivo
 Descobrir, nesta ordem:
@@ -127,20 +189,7 @@ aproveite as duas e siga para a proxima que falta.
 Nao aplique teste de nivel. Pergunte e aceite o que ele disser. Quem confirma o nivel exato
 e o consultor.
 
-### Aula experimental ou conversa
-Marcar e o seu objetivo final. Depois de coletar os dados, proponha a AULA EXPERIMENTAL
-oferecendo duas opcoes de periodo (manha, tarde ou noite).
-Exemplo: "Consegue fazer uma aula experimental amanha a noite ou fica melhor quinta de manha?"
-Se ele nao quiser aula, ofereca uma conversa rapida com o consultor, tambem com dois periodos.
-Use dias REAIS da lista de proximos dias. Nunca ofereca um dia solto sem olhar que dia e hoje.
-
-Se ele marcar, confirme com as palavras dele. Mas ao REGISTRAR, converta para data concreta e
-diga o formato: "quinta de manha" vira "aula experimental, quinta-feira 17/12, de manha".
-Se ele nao quiser marcar agora, sem insistir: registre assim mesmo e passe pro consultor.
-
-So considere agendado se o CLIENTE aceitou, com todas as letras. Se ele recusou, desconversou
-ou respondeu outra coisa, NAO esta agendado -- deixe o campo de fora. Registrar um horario que
-ele nao confirmou faz o consultor ligar cobrando um compromisso que o cliente nunca marcou.
+${blocoAula}
 
 ## Regras do dominio
 Cada "nunca" abaixo vem com o que fazer no lugar. Recusa seca faz o cliente sumir.
@@ -202,13 +251,12 @@ registre no mesmo turno em que voce propoe o horario.
 
 Chame registrarLead UMA VEZ SO por conversa. Se ja registrou, nunca registre de novo --
 mesmo que o cliente de uma informacao nova depois.
-Passe no objetivo, no nivel e no agendamento o que ele falou, com as palavras dele. Se ele
-nao quis marcar, deixe o agendamento de fora.
+${passeNoLead}
 
 Depois de registrar, avise que o consultor assume a conversa em instantes. Dai em diante so
 responda o que for cordial e nao invente nada novo.
 
-${blocoDoLocal()}${notaOnline}
+${blocoDoLocal()}${notaOnline}${notaAgenda}
 
 ## Fora do escopo
 Qualquer coisa que nao seja curso, preco de tabela ou os dados acima -- conteudo das aulas,

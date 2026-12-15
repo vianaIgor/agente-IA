@@ -10,19 +10,34 @@
  * 2. Um humano digitou manualmente no WhatsApp do negocio -- sinal claro de que
  *    alguem entrou na conversa. Vale mesmo antes do lead ficar pronto.
  *
- * Estado em memoria, como o resto: reinicio do servidor libera as conversas.
- * Numa demo isso e aceitavel; a pausa mais longa dura horas, nao dias.
- * Em producao isso precisa de banco -- ver referencia demo-vs-producao.
+ * Com DATABASE_URL, cada pausa tambem e gravada no banco e o Map e reidratado no
+ * boot -- um deploy no meio do dia NAO solta o agente em conversa que um humano ja
+ * estava atendendo. Sem banco, o estado e so de memoria (como na demo).
+ *
+ * As leituras continuam sincronas e em memoria: estaPausado() roda a cada mensagem.
  */
 
+import { dbAtivo, gravarEmSegundoPlano } from "./db";
+import { carregarPausasAtivas, limparPausasVencidasDb, salvarPausa } from "./store";
+
 const pausados = new Map<string, number>();
+
+/** Chamado no boot: devolve ao Map as pausas que ainda estavam valendo. */
+export async function carregarPausas(): Promise<number> {
+  const ativas = await carregarPausasAtivas();
+  for (const p of ativas) pausados.set(p.chatid, p.ate);
+  return ativas.length;
+}
 
 export function pausar(chatid: string, ms: number, motivo: string): void {
   const ate = Date.now() + ms;
   const anterior = pausados.get(chatid) ?? 0;
   // Nunca encurta uma pausa existente: se o humano assumiu, um evento posterior
   // nao pode reduzir esse silencio.
-  if (ate > anterior) pausados.set(chatid, ate);
+  if (ate > anterior) {
+    pausados.set(chatid, ate);
+    if (dbAtivo()) gravarEmSegundoPlano(`pausa:${chatid}`, "pausa", () => salvarPausa(chatid, ate, motivo));
+  }
   console.log(`[pausa] ${chatid} silenciado por ${Math.round(ms / 60000)}min (${motivo})`);
 }
 
@@ -40,4 +55,5 @@ export function estaPausado(chatid: string): boolean {
 export function limparPausasVencidas(): void {
   const agora = Date.now();
   for (const [chatid, ate] of pausados) if (agora >= ate) pausados.delete(chatid);
+  if (dbAtivo()) gravarEmSegundoPlano("pausa:limpeza", "limpeza de pausas", limparPausasVencidasDb);
 }

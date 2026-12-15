@@ -1,9 +1,12 @@
-import { GoogleGenAI, type Content } from "@google/genai";
+import { GoogleGenAI, type Content, type Part } from "@google/genai";
 import { config } from "./config";
 import { buildSystemPrompt } from "./prompt";
 import { declaracoes } from "./tools";
 import { esquecerLead } from "./catalogo";
 import { executarTool } from "./tool-runner";
+import { dbAtivo, gravarEmSegundoPlano } from "./db";
+import { prod } from "./prod-config";
+import { apagarSessaoDb, carregarSessoesDb, limparSessoesVelhasDb, salvarSessaoDb } from "./store";
 
 const ai = new GoogleGenAI({ apiKey: config.geminiApiKey });
 
@@ -20,6 +23,30 @@ interface Sessao {
 }
 
 const sessoes = new Map<string, Sessao>();
+
+/**
+ * Grava o historico no banco (escrita atras), quando ha DATABASE_URL.
+ * O JSON e tirado AGORA, de forma sincrona: o historico continua mudando depois.
+ */
+function persistir(chatid: string): void {
+  if (!dbAtivo()) return;
+  const s = sessoes.get(chatid);
+  if (!s) return;
+  const json = JSON.stringify(s.historico);
+  gravarEmSegundoPlano(`sessao:${chatid}`, "sessao", () => salvarSessaoDb(chatid, json));
+}
+
+/**
+ * Chamado no boot: devolve ao Map as conversas que ainda estavam dentro do prazo.
+ * O historico volta EXATAMENTE como foi salvo -- inclusive os thoughtSignature do Gemini 3.x.
+ */
+export async function carregarSessoes(): Promise<number> {
+  const salvas = await carregarSessoesDb(config.sessaoTtlMs);
+  for (const x of salvas) {
+    sessoes.set(x.chatid, { historico: x.historico as Content[], ultimoAcesso: x.ultimoAcesso });
+  }
+  return salvas.length;
+}
 
 function pegarSessao(chatid: string): Sessao {
   let s = sessoes.get(chatid);
@@ -66,6 +93,11 @@ export function limparSessoesOciosas(): number {
     }
   }
   if (n > 0) console.log(`[agent] ${n} sessao(oes) ociosa(s) descartada(s)`);
+  if (dbAtivo()) {
+    gravarEmSegundoPlano("sessao:limpeza", "limpeza de sessoes", () =>
+      limparSessoesVelhasDb(config.sessaoTtlMs)
+    );
+  }
   return n;
 }
 
@@ -77,6 +109,7 @@ export function totalSessoes(): number {
 export function resetarSessao(chatid: string): void {
   sessoes.delete(chatid);
   esquecerLead(chatid);
+  if (dbAtivo()) gravarEmSegundoPlano(`sessao:${chatid}`, "sessao", () => apagarSessaoDb(chatid));
 }
 
 /**
@@ -109,7 +142,54 @@ export function marcarHistorico(chatid: string): number {
  */
 export function desfazerTurno(chatid: string, marcador: number): void {
   const s = sessoes.get(chatid);
-  if (s && s.historico.length > marcador) s.historico.length = marcador;
+  if (s && s.historico.length > marcador) {
+    s.historico.length = marcador;
+    persistir(chatid);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Resiliencia do Gemini
+//
+// Antes: 429/500/timeout subia ate um catch que so logava, e o cliente ficava no
+// silencio. Agora o erro TRANSITORIO e tentado de novo com espera crescente; erro
+// permanente (400, 401, 403: chave ou pedido invalido) nao adianta repetir.
+// Se esgotar, quem chamou decide o que dizer ao cliente (ver index.ts).
+// ---------------------------------------------------------------------------
+
+const STATUS_TRANSITORIOS = new Set([408, 429, 500, 502, 503, 504]);
+
+function transitorio(e: unknown): boolean {
+  const status = (e as { status?: unknown } | null)?.status;
+  if (typeof status === "number") return STATUS_TRANSITORIOS.has(status);
+  return true; // sem status HTTP: rede, DNS, timeout
+}
+
+function comTimeout<T>(promessa: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limite = new Promise<never>((_, rejeitar) => {
+    timer = setTimeout(() => rejeitar(new Error(`gemini: timeout de ${ms}ms`)), ms);
+  });
+  return Promise.race([promessa, limite]).finally(() => clearTimeout(timer));
+}
+
+async function comRetry<T>(chamada: () => Promise<T>): Promise<T> {
+  let ultimo: unknown;
+  for (let tentativa = 1; tentativa <= prod.geminiTentativas; tentativa++) {
+    try {
+      return await comTimeout(chamada(), prod.geminiTimeoutMs);
+    } catch (e) {
+      ultimo = e;
+      if (!transitorio(e) || tentativa === prod.geminiTentativas) break;
+      const espera = 1000 * 2 ** (tentativa - 1) + Math.floor(Math.random() * 300);
+      console.warn(
+        `[agent] gemini falhou (tentativa ${tentativa}/${prod.geminiTentativas}), ` +
+          `nova tentativa em ${espera}ms: ${e instanceof Error ? e.message.slice(0, 120) : e}`
+      );
+      await new Promise((r) => setTimeout(r, espera));
+    }
+  }
+  throw ultimo;
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +220,7 @@ export async function responder(
   sessao.historico.push({ role: "user", parts: [{ text: entrada }] });
 
   for (let i = 0; i < config.maxToolIteracoes; i++) {
-    const resposta = await ai.models.generateContent({
+    const resposta = await comRetry(() => ai.models.generateContent({
       model: config.geminiModel,
       contents: sessao.historico,
       config: {
@@ -152,7 +232,7 @@ export async function responder(
         temperature: config.temperatura,
         maxOutputTokens: config.maxOutputTokens,
       },
-    });
+    }));
 
     const chamadas = resposta.functionCalls ?? [];
 
@@ -166,6 +246,7 @@ export async function responder(
         turnoFinal?.parts?.length ? turnoFinal : { role: "model", parts: [{ text: texto }] }
       );
       sessao.historico = podar(sessao.historico);
+      persistir(chatid);
       return texto;
     }
 
@@ -189,14 +270,16 @@ export async function responder(
           }
     );
 
-    // Executa e devolve os resultados na mesma ordem.
-    const resultados = chamadas.map((c) => {
+    // Executa em SEQUENCIA e devolve os resultados na mesma ordem. Nao e Promise.all de
+    // proposito: agendarHorario precisa terminar antes de registrarLead ler o agendamento.
+    const resultados: Part[] = [];
+    for (const c of chamadas) {
       const nome = c.name ?? "";
       const args = (c.args ?? {}) as Record<string, unknown>;
       console.log(`[agent] tool ${nome}(${JSON.stringify(args)})`);
-      const saida = executarTool(nome, args, chatid);
-      return { functionResponse: { name: nome, response: saida as Record<string, unknown> } };
-    });
+      const saida = await executarTool(nome, args, chatid);
+      resultados.push({ functionResponse: { name: nome, response: saida as Record<string, unknown> } });
+    }
 
     sessao.historico.push({ role: "user", parts: resultados });
   }
@@ -204,5 +287,6 @@ export async function responder(
   // Estourou o teto de iteracoes ou veio resposta vazia.
   console.warn(`[agent] turno sem resposta util para ${chatid}`);
   sessao.historico = podar(sessao.historico);
+  persistir(chatid);
   return config.fraseFallback;
 }
