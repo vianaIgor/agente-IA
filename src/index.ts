@@ -13,6 +13,7 @@ import { estaPausado, limparPausasVencidas, pausar } from "./pausa";
 import { iniciarProducao } from "./producao";
 import { agendaAtiva, planilhaAtiva, prod } from "./prod-config";
 import { dbAtivo } from "./db";
+import { normalizarWebhook } from "./webhook-formato";
 
 const app = express();
 app.use(express.json({ limit: "2mb" }));
@@ -217,7 +218,9 @@ function excedeuLimite(chatid: string): boolean {
   return recentes.length > prod.rateLimitPorMin;
 }
 
-app.post("/webhook", (req, res) => {
+// Aceita /webhook e /webhook/<qualquer-sufixo>: a Orkesio pode acrescentar o nome do evento
+// ao fim da URL (opcao url_append do webhook) e um 404 aqui faz o agente parar de responder.
+app.post(/^\/webhook(?:\/.*)?$/, (req, res) => {
   if (!segredoConfere(req.query.secret)) {
     res.sendStatus(401);
     return;
@@ -227,8 +230,18 @@ app.post("/webhook", (req, res) => {
   res.sendStatus(200);
 
   try {
-    const body = req.body as UazapiWebhook;
-    const msg = body?.message;
+    // Aceita o formato v1 (uazapi) e o formato novo da Orkesio, e registra o que chegou.
+    const norm = normalizarWebhook(req.body);
+    if (norm.formato === "desconhecido") {
+      const chaves = Object.keys((req.body ?? {}) as Record<string, unknown>).join(",");
+      console.warn(`[webhook] ${req.path} | payload desconhecido (campos: ${chaves || "nenhum"})`);
+      return;
+    }
+    if (!norm.corpo) return; // evento da Orkesio que nao e mensagem (status, presenca...)
+    console.log(`[webhook] ${req.path} | formato=${norm.formato} | evento=${norm.evento}`);
+
+    const body = norm.corpo as UazapiWebhook;
+    const msg = body.message;
     if (!msg) return;
 
     // Filtro opcional de instancia (util com webhook GLOBAL). Vazio = aceita tudo.
@@ -272,6 +285,13 @@ app.post("/webhook", (req, res) => {
   } catch (e) {
     console.error("[webhook] payload invalido:", e);
   }
+});
+
+// Qualquer rota que nao existe: o log diz QUAL caminho a Orkesio tentou. (Sem a query string,
+// que carrega o ?secret=.)
+app.use((req, res) => {
+  console.warn(`[http] 404 ${req.method} ${req.path}`);
+  res.sendStatus(404);
 });
 
 // ---------------------------------------------------------------------------
